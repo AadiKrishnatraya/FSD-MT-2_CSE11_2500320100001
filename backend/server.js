@@ -219,7 +219,6 @@ app.post('/api/bookings', async (req, res) => {
   }
 });
 
-
 app.get('/api/bookings', async (req, res) => {
   try {
     const filter = {};
@@ -265,6 +264,97 @@ app.get('/api/bookings/customer/:customerId', async (req, res) => {
     res.json(bookings);
   } catch (err) {
     res.status(500).json({ message: err.message });
+  }
+});
+
+app.put('/api/bookings/:id', async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid booking ID' });
+    }
+
+    const existing = await Booking.findById(req.params.id);
+    if (!existing) return res.status(404).json({ message: 'Booking not found' });
+
+    const roomID = req.body.roomID ?? existing.roomID;
+    const customerId = req.body.customerId ?? existing.customerId;
+    const checkIn = req.body.checkInDate ? new Date(req.body.checkInDate) : existing.checkInDate;
+    const checkOut = req.body.checkOutDate ? new Date(req.body.checkOutDate) : existing.checkOutDate;
+    const numberOfGuests = req.body.numberOfGuests ?? existing.numberOfGuests;
+    const bookingStatus = req.body.bookingStatus ?? existing.bookingStatus;
+
+    if (Number.isNaN(checkIn.getTime()) || Number.isNaN(checkOut.getTime())) {
+      return res.status(400).json({ message: 'Invalid check-in or check-out date' });
+    }
+    if (checkOut <= checkIn) {
+      return res.status(400).json({ message: 'Check-out date must be after check-in date' });
+    }
+
+    const [room, customer] = await Promise.all([
+      Room.findById(roomID),
+      Customer.findById(customerId),
+    ]);
+    if (!room) return res.status(404).json({ message: 'Room not found' });
+    if (!customer) return res.status(404).json({ message: 'Customer not found' });
+    if (numberOfGuests > room.capacity) {
+      return res.status(400).json({ message: `Room capacity is ${room.capacity} guests` });
+    }
+
+    if (['Confirmed', 'Checked-In'].includes(bookingStatus)) {
+      const overlap = await Booking.findOne({
+        _id: { $ne: existing._id },
+        roomID,
+        bookingStatus: { $in: ['Confirmed', 'Checked-In'] },
+        checkInDate: { $lt: checkOut },
+        checkOutDate: { $gt: checkIn },
+      });
+      if (overlap) {
+        return res.status(409).json({ message: 'Room is already booked for the selected dates' });
+      }
+    }
+
+    let totalAmount = req.body.totalAmount;
+    if (totalAmount === undefined) {
+      const datesOrRoomChanged =
+        roomID.toString() !== existing.roomID.toString() ||
+        checkIn.getTime() !== existing.checkInDate.getTime() ||
+        checkOut.getTime() !== existing.checkOutDate.getTime();
+      if (datesOrRoomChanged) {
+        const nights = Math.ceil((checkOut - checkIn) / (1000 * 60 * 60 * 24));
+        totalAmount = nights * room.pricePerNight;
+      } else {
+        totalAmount = existing.totalAmount;
+      }
+    }
+
+    const updatedBooking = await Booking.findByIdAndUpdate(
+      req.params.id,
+      {
+        roomID,
+        customerId,
+        checkInDate: checkIn,
+        checkOutDate: checkOut,
+        numberOfGuests,
+        totalAmount,
+        bookingStatus,
+      },
+      { new: true, runValidators: true }
+    )
+      .populate('roomID', 'roomNumber roomType pricePerNight status')
+      .populate('customerId', 'customerName email phone');
+
+    if (bookingStatus === 'Checked-In') {
+      await Room.findByIdAndUpdate(roomID, { status: 'Occupied' });
+    } else if (
+      ['Checked-Out', 'Cancelled'].includes(bookingStatus) &&
+      existing.bookingStatus === 'Checked-In'
+    ) {
+      await Room.findByIdAndUpdate(roomID, { status: 'Available' });
+    }
+
+    res.json(updatedBooking);
+  } catch (err) {
+    res.status(400).json({ message: err.message });
   }
 });
 
